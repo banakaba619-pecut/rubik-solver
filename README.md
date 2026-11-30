@@ -23,7 +23,7 @@ network), answers 10 scrambled cubes in a single run.
 - **Two-phase IDA\*** — phase 1 searches into G1 = ⟨U, D, R², F², L², B²⟩,
   phase 2 finishes inside it. The search keeps improving the best solution
   found while nodes remain (`first: false` semantics), with a **fixed
-  8,000,000-node budget per search** and a 50,000,000-node first-solution
+  2,000,000-node budget per search** and a 50,000,000-node first-solution
   fallback, so a cube is never left unanswered.
 - **Tier-2 improvements** — the phase-1 heuristic is the max of three
   admissible bounds: slice×twist, slice×flip, and a third **TwistFlip**
@@ -31,6 +31,17 @@ network), answers 10 scrambled cubes in a single run.
   time in ~0.7 s). Every cube is also solved from its **inverse** (same
   search, same budget, capped at the forward length so only a strictly
   shorter answer can win) and the shorter of the two answers is kept.
+- **Multi-axis G1** — every cube is solved from three whole-cube
+  orientations (identity, R-on-top, F-on-top): the input cube is conjugated
+  by the rotation (C\* = P ∘ C ∘ P⁻¹, a group automorphism, so the
+  re-rooted cube is always reachable), searched with the unchanged
+  axis-relative tables, and the solution mapped back through the rotation's
+  face map. The shortest of the six searches (3 orientations ×
+  forward/inverse) wins. The three "flipped" labelings of the same axes were
+  measured and add nothing, so they are not run. (A naive right-multiplied
+  rotation is wrong — it moves the centres and produces unreachable cubes;
+  conjugation is the correct transform, verified on 300 random scrambles × 5
+  rotations with the kit's own checker, 150/150 mapped solutions valid.)
 - **Deterministic by construction** — fixed node budgets only. No wall-clock
   cutoffs, no `Math.random()`: the two grading runs write byte-identical
   outputs.
@@ -39,31 +50,56 @@ network), answers 10 scrambled cubes in a single run.
 
 | Set | Score / 1,000,000 | Lengths | Mean |
 | --- | --- | --- | --- |
-| Practice (kit) | **692,912** | 16, 17, 18, 21, 19, 19, 20, 19, 20, 20 | 18.9 |
-| Generated set A | 740,351 | 19, 20, 17, 18, 19, 19, 17, 16, 19, 20 | 18.4 |
-| Generated set B | 730,095 | 20, 20, 19, 15, 20, 18, 16, 20, 19, 17 | 18.4 |
-| Generated set C | 701,480 | 20, 20, 19, 17, 20, 20, 19, 19, 20, 17 | 19.1 |
-| Generated set D | 642,525 | 19, 19, 19, 20, 20, 20, 21, 18, 20, 21 | 19.7 |
+| Practice (kit) | **727,974** | 16, 17, 18, 20, 17, 19, 20, 19, 20, 17 | 18.3 |
+| Generated set A | 803,627 | 19, 18, 17, 18, 18, 15, 15, 16, 19, 20 | 17.5 |
+| Generated set B | 758,522 | 20, 20, 19, 15, 18, 17, 16, 19, 18, 17 | 17.9 |
+| Generated set C | 715,537 | 19, 20, 19, 17, 19, 20, 18, 19, 20, 17 | 18.8 |
+| Generated set D | 674,176 | 19, 19, 19, 19, 20, 18, 19, 18, 19, 20 | 19.0 |
+| Generated set E | 774,272 | 18, 20, 16, 20, 17, 18, 19, 19, 14, 18 | 17.9 |
+| Generated set F | 682,749 | 19, 20, 18, 19, 19, 19, 20, 18, 19, 18 | 18.9 |
+| Generated set G | 731,212 | 19, 19, 16, 20, 19, 18, 18, 20, 18, 19 | 18.6 |
+| Generated set H | 746,861 | 19, 17, 19, 19, 17, 18, 19, 17, 18, 20 | 18.3 |
+| Generated set I | 689,424 | 19, 20, 19, 18, 19, 19, 20, 19, 20, 19 | 19.2 |
+| Generated set J | 754,721 | 14, 18, 19, 17, 18, 19, 20, 18, 19, 18 | 18.0 |
 
-Mean over the four generated sets: **703,613**. Every cube answered (50/50),
-whole-set wall time ≈ 14–16 s (limit 60 s), and two full runs produce
-byte-identical `solution.txt` files.
+Mean over the ten generated sets: **733,111** (mean length 18.32). Every cube
+answered (110/110), whole-set wall time ≈ 21–27 s (limit 60 s), and two full
+runs produce byte-identical `solution.txt` files.
 
-### What tier-2 bought (tier-1 numbers kept for comparison)
+### What tier-2 bought (E8 numbers kept for comparison)
 
 Tier 1 (single search, 20M nodes, two bounds) scored 658,015 on practice
 (mean 19.6) and 660,832 across the generated sets (mean 19.78). Each
 tier-2 piece was measured separately on practice + the same 40 generated
 cubes: inverse search alone (10M+10M) 671,393 / 695,733; TwistFlip alone
 (20M) 670,078 / 667,042; both at 10M+10M 692,912 / 705,020. The adopted
-8M+8M configuration matches the 10M+10M practice score exactly (692,912)
-at ~25% less wall time (worst set 15.5 s vs 20.3 s); 7M+7M drops to
-686,184 / 701,352. A 20M+20M variant scores 696,556 on practice but takes
-33.0 s — over the 30 s self-imposed whole-set target — so it was dropped.
-Multi-axis G1 and total-length iteration were not attempted: at a fixed
-total node budget they would weaken each search below the proven 8M level,
-and the adopted configuration already meets every adoption criterion
-(mean length down ≥ 0.3, zero nulls, whole-set time < 30 s).
+8M+8M configuration ("E8", the first submission) matches the 10M+10M
+practice score exactly (692,912) at ~25% less wall time (worst set 15.5 s
+vs 20.3 s); 7M+7M drops to 686,184 / 701,352. A 20M+20M variant scores
+696,556 on practice but takes 33.0 s — over the 30 s self-imposed
+whole-set target — so it was dropped.
+
+Multi-axis G1 was then measured on practice + 100 generated cubes (sets
+A–J, fresh seeds from the kit's own generator), four budget splits:
+
+| Split | Practice | 10-set mean | Mean length (gen) | Worst wall |
+| --- | --- | --- | --- | --- |
+| E8 (1 orientation, 8M+8M) | 692,912 | 703,870 | 18.92 | 17.8 s |
+| Equal, 12 searches × 1.33M | 715,552 | 728,898 | 18.50 | 17.1 s |
+| Equal, 6 searches × 2.67M | 715,552 | — (a–d only: 738,306) | 18.30 (a–d) | 17.9 s |
+| E8 + rotated for long cubes only, 2M | 713,840 | — (a–d only: 721,020) | 18.55 (a–d) | 21.3 s |
+| **Adopted: 3 orientations × 2M (all cubes)** | **727,974** | **733,111** | **18.32** | **27.1 s** |
+| Adopted variant, 3 orientations × 1M | 727,974 | 732,267 | 18.44 | 21.6 s |
+
+The adopted split beats E8 by 35,062 on practice and 29,241 on the
+10-set mean (mean length down 0.60 moves — twice the ≥ 0.3 adoption
+threshold), with zero nulls and worst-set wall 27.1 s, inside the 30 s
+target. The 1M variant matches it on practice but loses 844 on the
+10-set mean, so the 2M version stands. Total-length iteration was not
+attempted. One honest caveat: the adopted split's wall time (21–27 s,
+vs E8's 14–18 s) leaves a ~2.2× margin to the 60 s hard limit on this
+machine, and wall times vary ±3 s run to run under shared-CPU load — the
+score gain was judged worth it.
 
 ## Run it
 

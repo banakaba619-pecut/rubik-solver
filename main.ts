@@ -731,6 +731,21 @@ const CFG = {
   twistFlip: process.env.RBK_TWISTFLIP !== '0',
 };
 
+// Multi-axis experiment config (off by default: exactly the adopted E8).
+// mode: off | equal | long | all
+//   equal: every orientation (6, or 3 when rots=1) gets `budget` nodes per
+//     search (forward and inverse alike) — the total is split evenly.
+//   long: E8 first (forward + inverse on the identity orientation), then
+//     the rotated orientations only for cubes whose E8 answer is at least
+//     `threshold` moves long, each rotated search capped at the best length.
+//   all: E8 first, then the rotated orientations for every cube.
+const AXIS_CFG = {
+  mode: process.env.RBK_AXIS_MODE || 'all',
+  budget: Number(process.env.RBK_AXIS_BUDGET || 2000000),
+  threshold: Number(process.env.RBK_AXIS_THRESHOLD || 20),
+  rots: Number(process.env.RBK_AXIS_ROTS || 0), // 0 = auto (equal: 2, long/all: 1)
+};
+
 // The inverse of a cubie cube: the cubie at position i moves back to
 // position cp[i] (resp. ep[i]); a corner's twist negates, an edge's flip
 // is its own inverse.
@@ -755,6 +770,167 @@ function invertMoves(moves) {
     out[i] = ((m / 3) | 0) * 3 + (m % 3 === 1 ? 1 : 2 - (m % 3));
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Whole-cube rotations (multi-axis experiment). A rotation is a 3x3 matrix
+// over {0, +/-1} with determinant +1, acting on 3D coordinates
+// (x: R=+1, y: U=+1, z: F=+1). The rotation as a cubie cube is built by
+// permuting the solved cube's facelets by the matrix and reading the result
+// back through fromFacelets; applying it to a cube uses the same multiply
+// convention as a face turn (the kit's own Cube.cornerMultiply does the
+// same). A move in the rotated frame maps back to the original frame by
+// the inverse face map: the face that the rotation sends to U is the face
+// whose turn the rotated U-turn is.
+// ---------------------------------------------------------------------------
+
+// Geometry of one face: its outward normal, and the "up" and "right"
+// directions of the face as seen from outside (the code's facelet
+// numbering is row-major in that view, top row first).
+const FACE_GEOM = {
+  U: { n: [0, 1, 0], up: [0, 0, -1], right: [1, 0, 0] },
+  R: { n: [1, 0, 0], up: [0, 1, 0], right: [0, 0, -1] },
+  F: { n: [0, 0, 1], up: [0, 1, 0], right: [1, 0, 0] },
+  D: { n: [0, -1, 0], up: [0, 0, 1], right: [1, 0, 0] },
+  L: { n: [-1, 0, 0], up: [0, 1, 0], right: [0, 0, 1] },
+  B: { n: [0, 0, -1], up: [0, 1, 0], right: [-1, 0, 0] },
+};
+
+// Position vector of facelet (face, n 1..9), scaled by 3.
+function faceletVec(face, n) {
+  const g = FACE_GEOM[face];
+  const row = ((n - 1) / 3) | 0;
+  const col = (n - 1) % 3;
+  return [
+    3 * g.n[0] + (col - 1) * g.right[0] + (1 - row) * g.up[0],
+    3 * g.n[1] + (col - 1) * g.right[1] + (1 - row) * g.up[1],
+    3 * g.n[2] + (col - 1) * g.right[2] + (1 - row) * g.up[2],
+  ];
+}
+const FACELET_BY_POS = new Map();
+for (let fi = 0; fi < 6; fi++) {
+  for (let n = 1; n <= 9; n++) {
+    FACELET_BY_POS.set(faceletVec(FACES[fi], n).join(','), fi * 9 + n - 1);
+  }
+}
+function applyMat(mat, v) {
+  return [
+    mat[0][0] * v[0] + mat[0][1] * v[1] + mat[0][2] * v[2],
+    mat[1][0] * v[0] + mat[1][1] * v[1] + mat[1][2] * v[2],
+    mat[2][0] * v[0] + mat[2][1] * v[1] + mat[2][2] * v[2],
+  ];
+}
+
+// The rotation as a cubie cube, plus its face map (face index -> face
+// index under the rotation) and the inverse face map. Built directly from
+// the geometry: a rigid rotation permutes the corner/edge positions and
+// adds a fixed orientation change to each. (It cannot go through
+// fromFacelets: a rotated solved cube has the "wrong" colours on the
+// centres, because the centres move with the rotation while a cube state
+// keeps them fixed.)
+function rotationFromMatrix(mat) {
+  // 3D coordinates of the corner/edge positions, in the code's order.
+  const cornerPos = [[1, 1, 1], [-1, 1, 1], [-1, 1, -1], [1, 1, -1], [1, -1, 1], [-1, -1, 1], [-1, -1, -1], [1, -1, -1]];
+  const edgePos = [[1, 1, 0], [0, 1, 1], [-1, 1, 0], [0, 1, -1], [1, -1, 0], [0, -1, 1], [-1, -1, 0], [0, -1, -1], [1, 0, 1], [-1, 0, 1], [-1, 0, -1], [1, 0, -1]];
+  const cornerAt = new Map(cornerPos.map((p, i) => [p.join(','), i]));
+  const edgeAt = new Map(edgePos.map((p, i) => [p.join(','), i]));
+  // Where each facelet ends up: the facelet at position v moves to M*v.
+  const faceletPos = [];
+  for (let fi = 0; fi < 6; fi++) {
+    for (let n = 1; n <= 9; n++) faceletPos[fi * 9 + n - 1] = faceletVec(FACES[fi], n);
+  }
+  const movedFacelet = faceletPos.map((v) => {
+    const j = FACELET_BY_POS.get(applyMat(mat, v).join(','));
+    if (j === undefined) throw new Error('rotation maps a facelet off the cube');
+    return j;
+  });
+  const state = solvedCube();
+  for (let p = 0; p < 8; p++) {
+    const q = cornerAt.get(applyMat(mat, cornerPos[p]).join(','));
+    if (q === undefined) throw new Error('rotation maps a corner off the cube');
+    state.cp[q] = p;
+    // The orientation change: the corner's U/D-coloured facelet is
+    // CORNER_FACELET[p][0] (orientation 0); after the rotation it sits at
+    // movedFacelet[...], and its index in CORNER_FACELET[q] is the twist.
+    state.co[q] = CORNER_FACELET[q].indexOf(movedFacelet[CORNER_FACELET[p][0]]);
+  }
+  for (let p = 0; p < 12; p++) {
+    const q = edgeAt.get(applyMat(mat, edgePos[p]).join(','));
+    if (q === undefined) throw new Error('rotation maps an edge off the cube');
+    state.ep[q] = p;
+    state.eo[q] = EDGE_FACELET[q].indexOf(movedFacelet[EDGE_FACELET[p][0]]);
+  }
+  // Face map: the face whose normal is n goes to the face whose normal is M*n.
+  const faceMap = new Array(6);
+  for (let fi = 0; fi < 6; fi++) {
+    const w = applyMat(mat, FACE_GEOM[FACES[fi]].n);
+    faceMap[fi] = FACES.indexOf(
+      Object.keys(FACE_GEOM).find((f) => FACE_GEOM[f].n.join(',') === w.join(',')),
+    );
+  }
+  const invFaceMap = new Array(6);
+  for (let fi = 0; fi < 6; fi++) invFaceMap[faceMap[fi]] = fi;
+  return { state, faceMap, invFaceMap };
+}
+
+// The six orientations: 3 axes x 2 rotations. Index 0 is the identity
+// (the U/D axis as-is); index 1 is the same axis rotated 180 degrees
+// about U (same G1, different search order and coordinate labelling);
+// indices 2/3 put R/L on top (the R/L axis), 4/5 put F/B on top.
+const ROTATION_MATS = [
+  [[1, 0, 0], [0, 1, 0], [0, 0, 1]],     // identity — U/D axis
+  [[-1, 0, 0], [0, 1, 0], [0, 0, -1]],   // 180° about U — U/D axis, flipped
+  [[0, -1, 0], [1, 0, 0], [0, 0, 1]],    // R on top — R/L axis
+  [[0, 1, 0], [-1, 0, 0], [0, 0, 1]],    // L on top — R/L axis
+  [[1, 0, 0], [0, 0, 1], [0, -1, 0]],    // F on top — F/B axis
+  [[1, 0, 0], [0, 0, -1], [0, 1, 0]],    // B on top — F/B axis
+];
+let ROTATIONS = null;
+function getRotations() {
+  if (ROTATIONS !== null) return ROTATIONS;
+  ROTATIONS = ROTATION_MATS.map((m) => rotationFromMatrix(m));
+  return ROTATIONS;
+}
+
+// The product X ∘ Y of two cubie cubes (Y applied first, as a function):
+// the cubie now at `to` is the one Y brings there, taken from X. This is
+// the same multiply the face turns use (turnFace), generalised to any
+// cubie cube — including whole-cube rotations, which are not face turns.
+function multiplyCube(x, y) {
+  const out = solvedCube();
+  for (let to = 0; to < 8; to++) {
+    out.cp[to] = x.cp[y.cp[to]];
+    out.co[to] = (x.co[y.cp[to]] + y.co[to]) % 3;
+  }
+  for (let to = 0; to < 12; to++) {
+    out.ep[to] = x.ep[y.ep[to]];
+    out.eo[to] = (x.eo[y.ep[to]] + y.eo[to]) % 2;
+  }
+  return out;
+}
+
+// The cube viewed from a rotated frame: C* = P ∘ C ∘ P⁻¹, where P is the
+// rotation as a cubie cube. Conjugation is a group automorphism, so C* is
+// a reachable cube whenever C is, and it maps the rotation's axis onto
+// the standard U/D axis: the standard two-phase search on C* explores
+// the G1 subgroup of that axis. (A plain right multiplication C ∘ P does
+// NOT do this — it is not even a reachable cube for the 90° rotations,
+// whose corner/edge parities disagree — and its solutions do not map
+// back. Conjugation is the correct transformation.)
+function conjugateCube(cube, rot) {
+  return multiplyCube(multiplyCube(rot.state, cube), invertCube(rot.state));
+}
+
+// A move sequence from the rotated frame back to the original frame: a
+// turn of face f in the rotated frame is the turn of the face the inverse
+// rotation sends f to, same power.
+function mapMovesBack(moves, invFaceMap) {
+  return moves.map((m) => invFaceMap[(m / 3) | 0] * 3 + (m % 3));
+}
+// The forward map (original frame -> rotated frame), for the equivariance
+// test: a turn of face f is the turn of the face the rotation sends f to.
+function mapMovesFwd(moves, faceMap) {
+  return moves.map((m) => faceMap[(m / 3) | 0] * 3 + (m % 3));
 }
 
 // Mutable search state, reset per cube by solveCube.
@@ -888,6 +1064,29 @@ function runSearch(c, limit, stopAtFirst, maxLen) {
   return best;
 }
 
+// Solve one orientation (one rotated view of the cube): forward search,
+// then the inverse search, both capped so only a solution strictly shorter
+// than `cap` can win. Returns the best solution in the ORIGINAL frame,
+// or null when neither search found one.
+function solveOrientation(cube, rot, fwdBudget, invBudget, cap) {
+  const rc = conjugateCube(cube, rot);
+  const c = encodeAll(rc);
+  const fwd = runSearch(c, fwdBudget, false, cap);
+  let best = fwd;
+  if (!CFG.inverse) return best === null ? null : mapMovesFwd(best, rot.faceMap);
+  const bestLen = fwd !== null ? fwd.length : cap;
+  const ci = encodeAll(invertCube(rc));
+  const inv = runSearch(ci, invBudget, false, bestLen);
+  if (inv !== null) {
+    const back = invertMoves(inv);
+    if (best === null || back.length < best.length) best = back;
+  }
+  if (best === null) return null;
+  // Map the solution back: S = P⁻¹ ∘ S* ∘ P, so each move of S* maps
+  // through P⁻¹'s face map, which is the rotation's (forward) face map.
+  return mapMovesFwd(best, rot.faceMap);
+}
+
 // Solve one cube. Returns an array of move numbers, always non-null.
 function solveCube(facelets) {
   const cube = fromFacelets(facelets);
@@ -895,20 +1094,44 @@ function solveCube(facelets) {
   if (c.twist === 0 && c.flip === 0 && c.fr === SOLVED_FR && c.cornerPerm === 0 && c.edgePerm === 0 && c.parity === 0) {
     return [];
   }
-  let bestSol = runSearch(c, CFG.budget, false);
-  if (CFG.inverse) {
-    // Solve the inverse cube too: the search order is asymmetric, so the
-    // inverse often yields a shorter answer. Only a strictly shorter
-    // solution can win, so cap the inverse search at the forward length.
-    const ci = encodeAll(invertCube(cube));
-    const cap = bestSol !== null ? bestSol.length : 23;
-    const solI = runSearch(ci, CFG.invBudget, false, cap);
-    if (solI !== null) {
-      const back = invertMoves(solI);
-      if (bestSol === null || back.length < bestSol.length) bestSol = back;
+  const mode = AXIS_CFG.mode;
+  const rots = getRotations();
+  if (mode === 'equal') {
+    // Every orientation gets the same per-search budget; the cap tightens
+    // as better solutions are found, so later orientations only spend
+    // nodes looking for something strictly shorter.
+    const list = AXIS_CFG.rots === 1 ? [rots[0], rots[2], rots[4]] : rots;
+    let bestSol = null;
+    let cap = 23;
+    for (const rot of list) {
+      const sol = solveOrientation(cube, rot, AXIS_CFG.budget, AXIS_CFG.budget, cap);
+      if (sol !== null && (bestSol === null || sol.length < bestSol.length)) {
+        bestSol = sol;
+        cap = sol.length;
+      }
     }
+    if (bestSol !== null) return bestSol;
+  } else {
+    // E8: forward + inverse on the identity orientation.
+    let bestSol = solveOrientation(cube, rots[0], CFG.budget, CFG.invBudget, 23);
+    if (mode === 'long' || mode === 'all') {
+      const needAxes = mode === 'all' || bestSol === null || bestSol.length >= AXIS_CFG.threshold;
+      if (needAxes) {
+        const list = AXIS_CFG.rots === 2
+          ? [rots[2], rots[3], rots[4], rots[5]]
+          : [rots[2], rots[4]];
+        let cap = bestSol !== null ? bestSol.length : 23;
+        for (const rot of list) {
+          const sol = solveOrientation(cube, rot, AXIS_CFG.budget, AXIS_CFG.budget, cap);
+          if (sol !== null && (bestSol === null || sol.length < bestSol.length)) {
+            bestSol = sol;
+            cap = sol.length;
+          }
+        }
+      }
+    }
+    if (bestSol !== null) return bestSol;
   }
-  if (bestSol !== null) return bestSol;
   // Fallback: a fresh first-solution search with a larger fixed budget.
   const fb = runSearch(c, 50000000, true);
   if (fb !== null) return fb;
@@ -946,7 +1169,8 @@ function main() {
 
 export {
   buildMoveTables, buildPruneTables, buildTwistFlip, solveCube, runSearch, main,
-  invertCube, invertMoves, phase1Heuristic,
+  invertCube, invertMoves, phase1Heuristic, solveOrientation,
+  getRotations, multiplyCube, conjugateCube, mapMovesBack, mapMovesFwd, ROTATION_MATS,
   encodeAll, encodeTwist, decodeTwist, encodeFlip, decodeFlip,
   encodeFRtoBR, decodeFRtoBR, encodeCornerPerm, encodeEdgePerm8,
   encodeCoordA, encodeCoordB, edgePermFromAB, permIndex, permFromIndex,
